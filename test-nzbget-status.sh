@@ -22,10 +22,12 @@ PORT=18080
 T=$(mktemp -d)
 CONF="$T/nzbget.conf"
 SERVER_PID=""
+AR_PID=""
 
 cleanup() {
     "$NZBGET" -c "$CONF" -Q >/dev/null 2>&1
     [[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null
+    [[ -n "$AR_PID" ]] && kill "$AR_PID" 2>/dev/null
     sleep 1  # NZBGet is still writing its queue directory while it shuts down
     rm -rf "$T" 2>/dev/null
 }
@@ -142,6 +144,34 @@ stop_nzbget
 start_nzbget
 expect "config_error" "$(metric config_error)" 0
 expect "download_paused" "$(metric download_paused)" 0
+
+echo
+echo "Auto-resume: config error from a directory that later reads again"
+stop_nzbget
+touch "$T/blocker"   # a file where a directory should be: ENOTDIR, like a stale NFS handle
+sed -i "s|^DestDir=.*|DestDir=$T/blocker/completed|" "$CONF"
+start_nzbget
+expect "paused by the config error" "$(metric config_error)/$(metric download_paused)" 1/1
+AR_PORT=$((PORT + 1))
+MONITORING_PORT=$AR_PORT ENABLE_HEALTH_PROBE=false NZBGET_CONF="$CONF" STATUS_FILE="$T/status.json" \
+    AUTO_RESUME_ON_CONFIG_ERROR=true AUTO_RESUME_INTERVAL=1 AUTO_RESUME_MIN_UPTIME=1 \
+    AUTO_RESUME_MARKER="$T/auto-resume-marker" \
+    python3 "$SRC_DIR/root/monitoring-server.py" >"$T/ar.log" 2>&1 &
+AR_PID=$!
+sleep 4
+expect "still paused while the directory is unreadable" "$(metric download_paused)" 1
+expect "the unreadable directory is logged" "$(grep -c 'still unreadable' "$T/ar.log" | awk '{print ($1 > 0)}')" 1
+rm "$T/blocker"; mkdir -p "$T/blocker/completed"
+paused_zero() { [[ "$(metric download_paused)" == 0 ]]; }
+for i in 1 2 3; do wait_for yes paused_zero && break; done
+expect "resumed once the directory reads" "$(metric download_paused)" 0
+expect "post-processing resumed" "$(metric post_paused)" 0
+expect "scan resumed" "$(metric scan_paused)" 0
+expect "auto_resumes_total" "$(curl -s "http://127.0.0.1:$AR_PORT/metrics" | awk '$1 == "nzbgetvpn_nzbget_auto_resumes_total" {print $2}')" 1
+rpc pausedownload >/dev/null
+sleep 4
+expect "a manual pause later in the same run is left alone" "$(metric download_paused)" 1
+kill "$AR_PID" 2>/dev/null; AR_PID=""
 
 echo
 echo "================================================"

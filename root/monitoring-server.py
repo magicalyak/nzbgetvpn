@@ -66,6 +66,23 @@ NZBGET_CONF = os.environ.get('NZBGET_CONF', '/config/nzbget.conf')
 CONFIG_ERROR_MESSAGE = 'Pausing all activities due to errors in configuration'
 NZBGET_START_LINE = re.compile(r'\tINFO\tnzbget \S+ (server|daemon)-mode\s*$')
 
+# Opt-in: resume NZBGet after a config-error pause once every directory in its
+# Paths section reads again. The usual cause is a network mount that returned
+# "Stale file handle" for a moment while NZBGet was starting; NZBGet checks its
+# paths only at start, so it stays paused after the mount recovers. Acts at
+# most once per NZBGet start (recorded in AUTO_RESUME_MARKER), so a pause made
+# by hand later in the same run is left alone.
+AUTO_RESUME_ON_CONFIG_ERROR = os.environ.get('AUTO_RESUME_ON_CONFIG_ERROR', 'false').lower() == 'true'
+AUTO_RESUME_INTERVAL = int(os.environ.get('AUTO_RESUME_INTERVAL', '60'))
+# Leave NZBGet alone this long after it starts, so a config error that is
+# still being fixed by hand is not resumed under someone's feet.
+AUTO_RESUME_MIN_UPTIME = int(os.environ.get('AUTO_RESUME_MIN_UPTIME', '120'))
+AUTO_RESUME_MARKER = os.environ.get('AUTO_RESUME_MARKER', '/config/.nzbgetvpn-auto-resumed-start')
+# A hung network mount can block a directory read forever; give up after this.
+AUTO_RESUME_PATH_TIMEOUT = float(os.environ.get('AUTO_RESUME_PATH_TIMEOUT', '10'))
+PATH_OPTIONS = ('MainDir', 'DestDir', 'InterDir', 'NzbDir', 'QueueDir', 'TempDir')
+_auto_resumes = 0
+
 # Check results that count as passing / as not having run at all
 PASSING = {'success', 'up', 'stable'}
 NOT_RUN = {'skipped', 'unknown', ''}
@@ -152,22 +169,27 @@ def vpn_interface_state(name):
         return False
 
 
-def fetch_nzbget_status():
-    """NZBGet's own view of itself (JSON-RPC `status`), or None if it did not answer."""
+def nzbget_call(method):
+    """Call a JSON-RPC method without parameters; its `result`, or None on any failure."""
     try:
         request = urllib.request.Request(
-            NZBGET_RPC_URL, data=b'{"method":"status"}',
+            NZBGET_RPC_URL, data=json.dumps({'method': method, 'params': []}).encode(),
             headers={'Content-Type': 'application/json'})
         user, password = os.environ.get('NZBGET_USER'), os.environ.get('NZBGET_PASS')
         if user and password:
             token = base64.b64encode(f'{user}:{password}'.encode()).decode()
             request.add_header('Authorization', f'Basic {token}')
         with urllib.request.urlopen(request, timeout=NZBGET_RPC_TIMEOUT) as response:
-            result = json.load(response).get('result')
-        return result if isinstance(result, dict) else None
+            return json.load(response).get('result')
     except Exception as e:
-        logger.debug(f"NZBGet status call failed: {e}")
+        logger.debug(f"NZBGet {method} call failed: {e}")
         return None
+
+
+def fetch_nzbget_status():
+    """NZBGet's own view of itself (JSON-RPC `status`), or None if it did not answer."""
+    result = nzbget_call('status')
+    return result if isinstance(result, dict) else None
 
 
 def nzbget_log_files(conf_path=None):
@@ -216,13 +238,130 @@ def nzbget_config_error(log_paths):
     return None
 
 
+def nzbget_paths(conf_path=None):
+    """The directories in nzbget.conf's Paths section, ${MainDir} expanded, in order."""
+    options = {}
+    try:
+        with open(conf_path or NZBGET_CONF, 'r', errors='replace') as f:
+            for line in f:
+                key, sep, value = line.strip().partition('=')
+                if sep and key in PATH_OPTIONS:
+                    options[key] = value.strip()
+    except OSError:
+        return []
+    main_dir = options.get('MainDir', '')
+    paths = []
+    for key in PATH_OPTIONS:
+        value = options.get(key, '').replace('${MainDir}', main_dir)
+        if value.startswith('/') and value not in paths:
+            paths.append(value)
+    return paths
+
+
+def paths_readable(paths, timeout=None):
+    """(True, None) if every directory lists, else (False, reason).
+
+    Runs in a daemon thread because a read on a hung hard-mounted NFS share
+    never returns; on timeout the thread is abandoned.
+    """
+    outcome = {}
+
+    def probe():
+        for path in paths:
+            try:
+                os.listdir(path)
+            except OSError as e:
+                outcome['error'] = f'{path}: {e.strerror or e}'
+                return
+        outcome['ok'] = True
+
+    worker = threading.Thread(target=probe, name='path-probe', daemon=True)
+    worker.start()
+    worker.join(AUTO_RESUME_PATH_TIMEOUT if timeout is None else timeout)
+    if worker.is_alive():
+        return False, 'timed out reading the directories'
+    if not paths:
+        return False, 'no directories found in nzbget.conf'
+    if outcome.get('ok'):
+        return True, None
+    return False, outcome.get('error', 'unknown error')
+
+
+def _read_marker():
+    try:
+        with open(AUTO_RESUME_MARKER) as f:
+            return float(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _write_marker(start):
+    try:
+        tmp = AUTO_RESUME_MARKER + '.tmp'
+        with open(tmp, 'w') as f:
+            f.write(f'{start:.0f}\n')
+        os.replace(tmp, AUTO_RESUME_MARKER)
+    except OSError as e:
+        logger.warning(f"Could not record the auto-resume in {AUTO_RESUME_MARKER}: {e}")
+
+
+def auto_resume_once(now=None):
+    """Resume NZBGet if its latest start paused it for config errors that have cleared.
+
+    Returns what happened, for logging and tests: no-status, not-paused,
+    no-config-error, starting, already-resumed, paths-unreadable,
+    resume-failed or resumed.
+    """
+    global _auto_resumes
+    now = time.time() if now is None else now
+    status = fetch_nzbget_status()
+    if status is None:
+        return 'no-status'
+    if not status.get('DownloadPaused'):
+        return 'not-paused'
+    if nzbget_config_error(nzbget_log_files()) is not True:
+        return 'no-config-error'
+    uptime = status.get('UpTimeSec')
+    if not isinstance(uptime, (int, float)) or uptime < AUTO_RESUME_MIN_UPTIME:
+        return 'starting'
+    start = now - uptime
+    marker = _read_marker()
+    # UpTimeSec is whole seconds and the two clocks are read apart; 60s is
+    # far below the time any restart takes.
+    if marker is not None and abs(marker - start) < 60:
+        return 'already-resumed'
+    ok, reason = paths_readable(nzbget_paths())
+    if not ok:
+        logger.warning(f"NZBGet is paused by a config error and a directory is still unreadable ({reason}); not resuming")
+        return 'paths-unreadable'
+    results = {m: nzbget_call(m) for m in ('resumedownload', 'resumepost', 'resumescan')}
+    if not all(r is True for r in results.values()):
+        logger.error(f"Auto-resume after config error failed: {results}")
+        return 'resume-failed'
+    _write_marker(start)
+    _auto_resumes += 1
+    logger.info("NZBGet was paused by config errors at start and its directories read again; "
+                "resumed download, post-processing and scan")
+    return 'resumed'
+
+
+def auto_resume_loop():
+    logger.info(f"Auto-resume after config errors is on (every {AUTO_RESUME_INTERVAL}s)")
+    while True:
+        try:
+            auto_resume_once()
+        except Exception as e:
+            logger.error(f"Auto-resume check failed: {e}")
+        time.sleep(AUTO_RESUME_INTERVAL)
+
+
 def escape_label(value):
     return str(value).replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
 
 
 def render_prometheus(status, status_age, history, interface_up, system=None,
                       start_time=None, max_age=HEALTH_STATUS_MAX_AGE,
-                      nzbget=None, config_error=None):
+                      nzbget=None, config_error=None, auto_resumes=None):
     """Build the Prometheus exposition from already-collected inputs.
 
     Pure function, so the semantics can be tested without a container.
@@ -339,6 +478,12 @@ def render_prometheus(status, status_age, history, interface_up, system=None,
               'Stays 1 until NZBGet restarts, even after a manual resume',
               [({}, 1 if config_error else 0)])
 
+    if auto_resumes is not None:
+        lines.append('# HELP nzbgetvpn_nzbget_auto_resumes_total Times NZBGet was resumed after a config-error pause '
+                     'since the monitor started (AUTO_RESUME_ON_CONFIG_ERROR)')
+        lines.append('# TYPE nzbgetvpn_nzbget_auto_resumes_total counter')
+        lines.append(f'nzbgetvpn_nzbget_auto_resumes_total {auto_resumes}')
+
     external_ip = (status or {}).get('external_ip')
     if external_ip and external_ip != 'unknown':
         gauge('nzbgetvpn_external_ip_info', 'External IP address seen by the latest health check',
@@ -410,6 +555,7 @@ def collect_prometheus():
         start_time=time.time() - get_uptime().get('seconds', 0),
         nzbget=fetch_nzbget_status(),
         config_error=nzbget_config_error(nzbget_log_files()),
+        auto_resumes=_auto_resumes if AUTO_RESUME_ON_CONFIG_ERROR else None,
     )
 
 
@@ -658,6 +804,9 @@ def run_server():
         threading.Thread(target=probe_loop, name='health-probe', daemon=True).start()
     else:
         logger.info("Health probe disabled (ENABLE_HEALTH_PROBE=false); relying on external runs of healthcheck.sh")
+
+    if AUTO_RESUME_ON_CONFIG_ERROR:
+        threading.Thread(target=auto_resume_loop, name='auto-resume', daemon=True).start()
 
     httpd = ThreadingHTTPServer(('', MONITORING_PORT), MonitoringHandler)
     logger.info(f"Starting monitoring server on port {MONITORING_PORT}")

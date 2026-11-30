@@ -456,6 +456,7 @@ The monitoring server runs the health check itself every `HEALTH_CHECK_INTERVAL`
 | `nzbgetvpn_nzbget_remaining_bytes` | Bytes left to download in the queue (paused items excluded) |
 | `nzbgetvpn_nzbget_server_standby` | 1 when NZBGet is downloading nothing, because the queue is empty or it is paused |
 | `nzbgetvpn_nzbget_config_error` | 1 when NZBGet's latest start logged "Pausing all activities due to errors in configuration". Stays 1 until NZBGet restarts, even after a manual resume, so use it to explain a pause, not to detect one. |
+| `nzbgetvpn_nzbget_auto_resumes_total` | Times the monitor resumed NZBGet after a config-error pause since it started. Only present with `AUTO_RESUME_ON_CONFIG_ERROR=true`. |
 
 System gauges (`nzbgetvpn_memory_usage_percent`, `nzbgetvpn_cpu_usage_percent`, `nzbgetvpn_load_average`, `nzbgetvpn_start_time`, `nzbgetvpn_external_ip_info`) are unchanged.
 
@@ -680,6 +681,11 @@ docker run -d \
 - `SUCCESS_RATE_WINDOW` - Runs used for `nzbgetvpn_success_rate_percent` (default: 20)
 - `NZBGET_RPC_URL` - NZBGet JSON-RPC endpoint read for the `nzbgetvpn_nzbget_*` metrics (default: `http://127.0.0.1:6789/jsonrpc`)
 - `NZBGET_RPC_TIMEOUT` - Seconds to wait for that call on each scrape (default: 3)
+- `AUTO_RESUME_ON_CONFIG_ERROR` - Resume NZBGet after a config-error pause once every directory in its Paths section (`MainDir`, `DestDir`, `InterDir`, `NzbDir`, `QueueDir`, `TempDir` in `nzbget.conf`) can be listed again (default: false). Meant for a network mount that returned "Stale file handle" while NZBGet was starting. Acts at most once per NZBGet start, so a pause made by hand later in the same run stays. Paths passed with `-o` on the command line are not checked.
+- `AUTO_RESUME_INTERVAL` - Seconds between checks (default: 60)
+- `AUTO_RESUME_MIN_UPTIME` - Seconds after NZBGet starts before it may be resumed (default: 120)
+- `AUTO_RESUME_MARKER` - File that records the NZBGet start it last resumed (default: `/config/.nzbgetvpn-auto-resumed-start`)
+- `AUTO_RESUME_PATH_TIMEOUT` - Seconds to wait for the directory check before treating it as unreadable (default: 10)
 - `VPN_PROBE_HOST` / `VPN_PROBE_HOST_FALLBACK` - Targets pinged through the VPN interface to test the tunnel (default: `1.1.1.1` / `9.9.9.9`)
 - `ENABLE_AUTO_RESTART` - Auto-restart failed services (default: false)
 - `RESTART_COOLDOWN_SECONDS` - Minimum seconds between restarts of a service (default: 300)

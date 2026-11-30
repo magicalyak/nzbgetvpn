@@ -2,6 +2,15 @@
 
 All notable changes to nzbgetvpn will be documented in this file.
 
+## [v26.3.3] - 2026-11-30
+
+### Added
+- **Opt-in auto-resume after a config-error pause** (`AUTO_RESUME_ON_CONFIG_ERROR=true`). When NZBGet's latest start logged "Pausing all activities due to errors in configuration" and it is still paused, the monitor lists every directory in `nzbget.conf`'s Paths section; once all of them read, it calls `resumedownload`, `resumepost` and `resumescan`. It waits `AUTO_RESUME_MIN_UPTIME` after the start, gives the directory check `AUTO_RESUME_PATH_TIMEOUT` (a hung NFS read is abandoned, not waited on), and records the start it resumed in `AUTO_RESUME_MARKER`, so it acts once per NZBGet start and a later manual pause stays. A stale NFS handle at process start paused NZBGet for 13 hours on 2026-11-15 and 30 hours on 2026-11-29, both times after the mount had recovered within minutes.
+- `nzbgetvpn_nzbget_auto_resumes_total`, present only when auto-resume is on.
+
+### CI
+- `test-metrics-render.py` covers every outcome of the check (resumed, already resumed for this start, a new start, too soon, not paused, API down, resume refused, a directory still unreadable, a clean start paused by hand). `test-nzbget-status.sh` starts a real NZBGet with a file where its DestDir should be, checks it stays paused while that path is unreadable, resumes once it is a directory, and leaves a later manual pause alone.
+
 ## [v26.3.2] - 2026-11-16
 
 ### Added
