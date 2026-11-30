@@ -1,5 +1,17 @@
 # nzbgetvpn Release Notes
 
+## v26.3.3 (2026-11-30)
+**New: optional auto-resume after a config-error pause**
+
+- Set `AUTO_RESUME_ON_CONFIG_ERROR=true` and the monitor resumes NZBGet when its latest start paused everything for config errors and every directory in its Paths section reads again. Off by default.
+- It acts once per NZBGet start, so pausing NZBGet by hand afterwards still works.
+- New series `nzbgetvpn_nzbget_auto_resumes_total` when it is on.
+- No changes to the VPN or kill switch. NZBGet is still 26.3.
+
+See CHANGELOG.md for the full list.
+
+---
+
 ## v26.3.2 (2026-11-16)
 **New: metrics that show when NZBGet is paused**
 

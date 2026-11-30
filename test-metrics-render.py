@@ -113,6 +113,28 @@ def serve_rpc(body, code=200):
     return f'http://127.0.0.1:{server.server_address[1]}/jsonrpc', seen, server.shutdown
 
 
+def serve_rpc_methods(results):
+    """HTTP server answering each JSON-RPC method from results. Returns (url, calls, stop)."""
+    calls = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            method = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0)))).get('method')
+            calls.append(method)
+            body = json.dumps({'version': '1.1', 'result': results.get(method)}).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f'http://127.0.0.1:{server.server_address[1]}/jsonrpc', calls, server.shutdown
+
+
 def series(text, name, labels=''):
     """Value of one sample, or None if absent. labels is the exact {...} body."""
     prefix = f'{name}{{{labels}}} ' if labels else f'{name} '
@@ -313,6 +335,65 @@ def main():
         plain = write_log(tmp, 'nzbget.log', clean_start, 3000)
         check("unrotated LogFile included", mod.nzbget_log_files(conf), [plain, new, old])
         check("missing nzbget.conf gives no files", mod.nzbget_log_files(os.path.join(tmp, 'none.conf')), [])
+
+    print("\nAuto-resume after a config-error pause")
+    resumes = ('resumedownload', 'resumepost', 'resumescan')
+    with tempfile.TemporaryDirectory() as tmp:
+        for d in ('completed', 'nzb', 'queue', 'inter', 'tmp'):
+            os.mkdir(os.path.join(tmp, d))
+        conf = os.path.join(tmp, 'nzbget.conf')
+        with open(conf, 'w') as f:
+            f.write(f'MainDir={tmp}\nDestDir=${{MainDir}}/completed\nInterDir={tmp}/inter\n'
+                    f'NzbDir=${{MainDir}}/nzb\nQueueDir=${{MainDir}}/queue\nTempDir={tmp}/tmp\n'
+                    'LogFile=${MainDir}/nzbget.log\n')
+        mod.NZBGET_CONF = conf
+        mod.AUTO_RESUME_MARKER = os.path.join(tmp, 'marker')
+        mod.AUTO_RESUME_MIN_UPTIME = 120
+        check("paths read from nzbget.conf with ${MainDir} expanded", mod.nzbget_paths(conf),
+              [tmp] + [os.path.join(tmp, d) for d in ('completed', 'inter', 'nzb', 'queue', 'tmp')])
+        write_log(tmp, 'nzbget.log', work + error_start, 2000)
+
+        def run(status_result, now=10000, resume_result=True):
+            results = {'status': status_result}
+            results.update({m: resume_result for m in resumes})
+            mod.NZBGET_RPC_URL, calls, stop = serve_rpc_methods(results)
+            try:
+                return mod.auto_resume_once(now), [c for c in calls if c != 'status']
+            finally:
+                stop()
+
+        paused = nzbget_status(DownloadPaused=True, PostPaused=True, ScanPaused=True, UpTimeSec=600)
+        check("paused, config error, directories readable: resumed",
+              run(paused), ('resumed', list(resumes)))
+        check("marker records the start time", mod._read_marker(), 9400.0)
+        check("same start again: left alone (a later manual pause stays)",
+              run(dict(paused, UpTimeSec=900), now=10300), ('already-resumed', []))
+        check("a new start with the same error: resumed again",
+              run(nzbget_status(DownloadPaused=True, UpTimeSec=300), now=20000), ('resumed', list(resumes)))
+        os.remove(mod.AUTO_RESUME_MARKER)
+        check("too soon after start: waits", run(nzbget_status(DownloadPaused=True, UpTimeSec=30)), ('starting', []))
+        check("no UpTimeSec: waits", run(nzbget_status(DownloadPaused=True)), ('starting', []))
+        check("not paused: nothing to do", run(nzbget_status(UpTimeSec=600)), ('not-paused', []))
+        check("API down: nothing to do", run(None), ('no-status', []))
+        check("resume refused: reported, marker not written",
+              run(paused, resume_result=False), ('resume-failed', list(resumes)))
+        check("no marker after a refused resume", mod._read_marker(), None)
+        os.rmdir(os.path.join(tmp, 'queue'))
+        check("a directory still unreadable: not resumed", run(paused), ('paths-unreadable', []))
+        check("unreadable reason names the directory",
+              mod.paths_readable(mod.nzbget_paths(conf))[1].startswith(os.path.join(tmp, 'queue')), True)
+        os.mkdir(os.path.join(tmp, 'queue'))
+        write_log(tmp, 'nzbget.log', error_start + work + clean_start, 2000)
+        check("paused by hand after a clean start: left alone", run(paused), ('no-config-error', []))
+        check("no paths in nzbget.conf is not readable",
+              mod.paths_readable([])[0], False)
+
+    text = mod.render_prometheus(status(), 5, history_ok, interface_up=True, auto_resumes=2)
+    check("auto-resume counter exported when on", series(text, 'nzbgetvpn_nzbget_auto_resumes_total'), '2')
+    check("counter typed as counter", '# TYPE nzbgetvpn_nzbget_auto_resumes_total counter' in text, True)
+    well_formed(mod, text, "auto-resume")
+    text = mod.render_prometheus(status(), 5, history_ok, interface_up=True)
+    check("no counter when auto-resume is off", series(text, 'nzbgetvpn_nzbget_auto_resumes_total'), None)
 
     print("\n" + "=" * 48)
     print(f"passed={_passed} failed={_failed}")
